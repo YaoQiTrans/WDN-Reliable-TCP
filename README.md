@@ -40,6 +40,13 @@ g++ -O3 -std=c++17 -fPIC -shared reliablewdn/pair_cover.cpp -o output/pair_cover
 
 ## Placement experiments
 
+On Net2, enumerate the optimal two-sensor layouts for BPC, M1 and M2 and find the minimum number of sites that distinguish every resolvable burst pair. The layouts are saved in `results/net2.json`.
+
+```sh
+python scripts/generate_pressure.py net2
+python scripts/net2_study.py
+```
+
 To compare all three models on KY 2, generate pressure signatures from `data/networks/ky2.inp` and solve the five-sensor placement problem. The reference setting uses a 10% sensor failure probability and a 90% reliability target.
 
 ```sh
@@ -68,7 +75,7 @@ python scripts/colocated_study.py
 $nets = 1..18 | ForEach-Object { "ky$_" }
 python scripts/generate_pressure.py --opening 8 @nets
 python scripts/generate_pressure.py --opening 12 @nets
-python scripts/kentucky_audits.py
+python scripts/opening_size_study.py
 ```
 
 **Solver performance.** The timing runs compare exact methods on six shortlists and selected full networks. The cuts-only driver uses basic witness cuts. The greedy strengthening described in the timing appendix is available in `scripts/ky2_cut_ablation.py` for KY 2.
@@ -80,5 +87,3 @@ python scripts/placement_experiments.py large-cuts 12 17
 python scripts/placement_experiments.py large-direct 17
 python scripts/placement_experiments.py large-direct 12 --direct-memory 18
 ```
-
-**Verification.** Run `scripts/check_hydraulics.py` to replay selected bursts, `scripts/verify_kentucky.py` to check the Kentucky layouts, and `scripts/verify.py` to check Net2 and the model constraints.

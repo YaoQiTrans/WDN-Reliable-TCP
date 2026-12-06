@@ -54,4 +54,4 @@ if __name__ == "__main__":
     parser.add_argument("networks", type=int, nargs="*", default=list(range(1,19)))
     for i in parser.parse_args().networks:
         save(OUT/f"opening_ky{i}.json",opening(f"ky{i}"))
-        print("Checked opening sizes",i,flush=True)
+        print("Evaluated opening sizes on KY",i,flush=True)

@@ -5,7 +5,8 @@ __pycache__/
 /data/signatures/
 /results/
 
-# Local manuscript, figure and table generators, build products and research notes
+# Local verification, manuscript tools, build products and research notes
+/local_checks/
 /scripts/make_figures.py
 /scripts/make_tables.py
 /scripts/kentucky_tables.py
