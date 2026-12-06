@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+
+# Generated pressure signatures and experimental records
+/data/signatures/
+/results/
+
+# Local manuscript, figure and table generators, build products and research notes
+/scripts/make_figures.py
+/scripts/make_tables.py
+/scripts/kentucky_tables.py
+/latex/
+/output/

@@ -1,0 +1,2 @@
+# Preserve the original EPANET input bytes used for the simulation checksums.
+/data/networks/*.inp -text
