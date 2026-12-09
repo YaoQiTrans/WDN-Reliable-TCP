@@ -6,7 +6,6 @@ import tempfile
 import warnings
 from pathlib import Path
 
-import networkx as nx
 import numpy as np
 
 warnings.filterwarnings("ignore", message="pkg_resources is deprecated as an API.*")
@@ -18,26 +17,6 @@ ROOT = Path(__file__).resolve().parents[1]
 FOOT = 0.3048
 PSI_PER_FOOT = 0.4333
 GPM_TO_LPS = 0.0630901964
-
-
-def site_order(model, names, demands):
-    """Start at the largest demand. Repeatedly maximize distance to selected sites."""
-    graph = nx.Graph()
-    for _, link in model.links():
-        a, b = link.start_node_name, link.end_node_name
-        length = float(getattr(link, "length", 0.0))
-        if not graph.has_edge(a, b) or graph[a][b]["length"] > length:
-            graph.add_edge(a, b, length=length)
-    position = int(np.argmax(demands))
-    nearest = np.full(len(names), np.inf)
-    result = []
-    for _ in range(len(names)):
-        result.append(position)
-        distances = nx.single_source_dijkstra_path_length(graph, names[position], weight="length")
-        nearest = np.minimum(nearest, [distances.get(n, np.inf) for n in names])
-        nearest[result] = -1
-        position = int(np.argmax(nearest))
-    return np.array(result)
 
 
 def numerical_input(name, raw):
@@ -114,12 +93,11 @@ def generate(name, reference_lps=10.0):
             ep.ENcloseH()
         finally:
             ep.ENclose()
-    ranked = site_order(model, sites, demands[active])
     dest = ROOT / "data" / "signatures"
     if reference_lps != 10.0:
         dest = dest / ("size" + format(reference_lps,"g"))
     dest.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(dest / (name + ".npz"), events=events, sites=sites, order=ranked,
+    np.savez_compressed(dest / (name + ".npz"), events=events, sites=sites,
                         baseline=base, drops=np.array(responses), flow_lps=discharges,
                         min_pressures=min_pressures,
                         xy=np.array([model.get_node(n).coordinates for n in sites]))

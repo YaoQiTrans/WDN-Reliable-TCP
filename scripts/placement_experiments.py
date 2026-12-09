@@ -10,35 +10,40 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from reliablewdn.problem import bits, load_problem, marginal_count, with_site_capacities
+from reliablewdn.problem import bits, load_problem
 from reliablewdn.optimize import solve_master, solve_direct
-from reliablewdn.pair_cover import solve_pair_cover
+from reliablewdn.pair_cover import solve_pair_cover_rows
 from reliablewdn.unrestricted import maximal_sites
-from reliablewdn.audit import from_readings
+from reliablewdn.scoring import from_readings
 from scripts.sensitivity_settings import RELIABILITY_SETTINGS
 
 OUT = ROOT / "results" / "placement"
-SETTINGS = [(.02,.90),(.05,.90),(.10,.90),(.15,.90),(.10,.85),(.10,.89),
-            (.10,.95),(.10,.985),(.10,.99)]
+COUNTED_OUT = OUT / "site_counts"
+REFERENCE_BUDGET = 20
 LIMIT = 3600
-BENCHMARK_CASES = [
-    (3, 5, .90), (3, 8, .90), (3, 12, .90), (5, 5, .90),
-    (12, 5, .90), (17, 5, .90), (3, 5, .985), (5, 5, .985),
-]
+BENCHMARK_BUDGET = 10
+BENCHMARK_NETWORKS = range(1, 11)
+BENCHMARK_METHODS = ("direct", "cuts", "certified")
 
 
-def path(network, method, budget=5, p=.1, rho=.9, count=0, memory_gb=6):
-    suffix = f"_mem{memory_gb:g}" if method=="direct" and memory_gb!=6 else ""
-    return OUT / f"{network}_n{count}_b{budget}_p{p:g}_r{rho:g}_{method}{suffix}.json"
+def path(network, method, budget=REFERENCE_BUDGET, p=.1, rho=.9):
+    suffix = "_mem12" if method == "direct" else ""
+    directory = OUT if method == "bpc" else COUNTED_OUT
+    return directory / f"{network}_n0_b{budget}_p{p:g}_r{rho:g}_{method}{suffix}.json"
 
 
 def read(*args, **kwargs):
     return json.loads(path(*args, **kwargs).read_text())
 
 
+def reference_layouts(number):
+    """Only certified optima under all three criteria enter the layout comparison."""
+    records = [read(f"ky{number}", method) for method in ("bpc", "m1", "certified")]
+    return records if all(row["solver"]["status"] == "optimal" for row in records) else None
+
+
 def benchmark_path(number, method, budget, rho):
-    memory_gb = 18 if (number, method, budget, rho) == (12, "direct", 5, .90) else 6
-    return path(f"ky{number}", method, budget, .1, rho, memory_gb=memory_gb)
+    return path(f"ky{number}", method, budget, .1, rho)
 
 
 def save(target, data):
@@ -54,91 +59,105 @@ def save(target, data):
         tmp.unlink(missing_ok=True)
 
 
-def settings(number, group):
+def budget_grid(reference_budget=REFERENCE_BUDGET):
+    return sorted(set(range(2,31,2)) | {0,1,5,reference_budget})
+
+
+def settings(number, group, reference_budget=REFERENCE_BUDGET):
     if group == "main":
-        return [(m,5,.10,.90) for m in ("m1","certified")]
+        return [(m,reference_budget,.10,.90) for m in ("m1","certified")]
     if group == "curves":
-        return [(m,b,.1,.9) for b in range(9) for m in ("m1","certified")] + [
-            (m,5,p,r) for p,r in RELIABILITY_SETTINGS for m in ("m1","certified")]
-    if group == "timing":
-        return [(m,5,.1,r) for r in (.9,.985) for m in ("m1","certified","cuts","direct")]
-    if group in ("large-cuts","large-direct"):
-        return [(group.split("-")[1],5,.1,.90)]
-    if group == "scale":
-        budgets = (5,8,12) if number == 3 else (5,)
-        return [(m,b,.1,r) for b in budgets for r in ((.9,.985) if b==5 else (.9,))
-                for m in ("certified","cuts","direct")]
+        if number != 2:
+            raise ValueError("The sensitivity analysis uses KY 2.")
+        return [(m,b,.1,.9) for b in budget_grid(reference_budget) if b for m in ("m1","certified")] + [
+            (m,reference_budget,p,r) for p,r in RELIABILITY_SETTINGS for m in ("m1","certified")]
+    if group == "benchmark":
+        if number not in BENCHMARK_NETWORKS:
+            raise ValueError("The computational benchmark covers KY 1 through KY 10.")
+        return [(method,BENCHMARK_BUDGET,.10,.90) for method in BENCHMARK_METHODS]
     raise ValueError(group)
 
 
-def run(number, group, direct_memory=6):
+def selected_sites(problem, solution):
+    if "site_counts" in solution:
+        counts = solution["site_counts"]
+        return ([site for site,n in zip(problem.sites,counts) for _ in range(n)]
+                if counts is not None else None)
+    layout = solution["layout"]
+    return [problem.sites[i] for i in bits(layout)] if layout is not None else None
+
+
+def run(number, group, reference_budget=REFERENCE_BUDGET):
     network = f"ky{number}"
     if group == "bpc":
-        target=path(network,"bpc")
+        target=path(network,"bpc",reference_budget)
         if not target.exists():
             with np.load(ROOT/"data/signatures"/(network+".npz")) as archive:
                 values=archive["drops"]
                 junctions=archive["sites"].tolist()
-            solve=solve_pair_cover(values,5,.10,LIMIT)
+            solve=solve_pair_cover_rows(values,reference_budget,.10,LIMIT)
             ids=list(bits(solve["layout"])) if solve["layout"] is not None else []
-            score=from_readings(values[:,ids],.1,.9,.1) if ids else None
+            score=from_readings(values[:,ids],.1,.9,.1) if solve["layout"] is not None else None
             if score is not None:
                 assert score["pairs"]==solve["objective"]
-            save(target,dict(network=network,method="bpc",budget=5,p=.1,rho=.9,candidates=len(junctions),
+            save(target,dict(network=network,method="bpc",budget=reference_budget,p=.1,rho=.9,candidates=len(junctions),
                              sites=[junctions[j] for j in ids],score=score,solver=solve,limit=LIMIT,threads=1))
             print(network,"BPC",solve["status"],solve["objective"],flush=True)
         return
-    count = 18 if group == "timing" else 0
-    tasks = [task for task in dict.fromkeys(settings(number,group))
-             if not path(network,*task,count,direct_memory).exists()]
+    tasks = [task for task in dict.fromkeys(settings(number, group, reference_budget))
+             if not path(network, *task).exists()]
     if not tasks:
         return
     start = perf_counter()
-    physical = load_problem(network,count,.10)
+    physical = load_problem(network, .10)
     reduced = maximal_sites(physical)
     prep = perf_counter() - start
     with np.load(ROOT / "data/signatures" / (network+".npz")) as archive:
         names = {s:i for i,s in enumerate(archive["sites"])}
         values = archive["drops"]
-    expanded = {}
     print(network, group, "candidate junctions", physical.m, "maximal columns",reduced.m,flush=True)
     for method,b,p,r in tasks:
-        target=path(network,method,b,p,r,count,direct_memory)
+        target=path(network, method, b, p, r)
         if target.exists():
             continue
-        # M1 uses at most q copies per junction in its coverage rows. Extra slots
-        # only pad a full-budget layout when too few representative junctions remain.
         cap = max(1,b)
-        if method == "m1":
-            cap = max((b+reduced.m-1)//reduced.m, min(cap, marginal_count(p,r)))
-        if cap not in expanded:
-            expanded[cap] = with_site_capacities(reduced,[cap]*reduced.m)
-        problem = expanded[cap]
         if method == "direct":
-            log_file = str(target.with_suffix(".log")) if direct_memory != 6 else None
-            solve = solve_direct(problem,b,p,r,LIMIT,direct_memory,log_file)
+            target.parent.mkdir(exist_ok=True, parents=True)
+            solve = solve_direct(reduced,b,p,r,LIMIT,12,str(target.with_suffix(".log")),site_capacity=cap)
         else:
-            solve = solve_master(problem,b,p,r,method,LIMIT)
-        selected = [problem.sites[i] for i in bits(solve["layout"])] if solve["layout"] is not None else None
+            solve = solve_master(reduced,b,p,r,method,LIMIT,site_capacity=cap,memory_gb=12)
+        selected = selected_sites(reduced,solve)
         score = None
         if selected is not None:
+            assert len(selected) == b
             score = from_readings(values[:,[names[s] for s in selected]],p,r,.10)
             objective = score["m1" if method=="m1" else "m2"]
             assert objective >= solve["objective"] and (solve["status"]!="optimal" or objective==solve["objective"])
             assert solve["bound"] is None or objective <= solve["bound"] + 1e-5
         save(target, dict(network=network,method=method,budget=b,p=p,rho=r,
-             candidates=physical.m,representatives=reduced.m,eligible=len(problem.eligible),site_capacity=b,
-             internal_copies=cap,threads=1,limit=LIMIT,soft_memory_gb=direct_memory if method=="direct" else 6,
+             candidates=physical.m,representatives=reduced.m,eligible=len(reduced.eligible),site_capacity=b,
+             representation="ordered_instruments_at_sites" if method=="direct" else "site_counts",
+             threads=1,limit=LIMIT,soft_memory_gb=12,
              preprocess_seconds=prep,solver=solve,sites=selected,score=score))
         print(network,method,b,p,r,solve["status"],solve["objective"],round(solve["elapsed"],2),flush=True)
 
 
 if __name__ == "__main__":
-    parser=argparse.ArgumentParser()
-    parser.add_argument("group",choices=["bpc","main","curves","timing","scale","large-cuts","large-direct"])
-    parser.add_argument("networks",type=int,nargs="+")
-    parser.add_argument("--direct-memory", type=float, nargs="+", default=[6])
-    args=parser.parse_args()
-    for net in args.networks:
-        for memory_gb in args.direct_memory:
-            run(net,args.group,memory_gb)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("group", choices=["main", "bpc", "curves", "benchmark"])
+    parser.add_argument("networks", type=int, nargs="*", metavar="KY_NUMBER",
+                        help="Kentucky network numbers (default: all networks in this experiment)")
+    parser.add_argument("--budget", type=int, help="Reference sensor budget (default 20)")
+    args = parser.parse_args()
+    if not args.networks:
+        args.networks = {"curves": [2], "benchmark": BENCHMARK_NETWORKS}.get(args.group, range(1, 19))
+    if any(n not in range(1, 19) for n in args.networks):
+        parser.error("Network numbers must be between 1 and 18.")
+    if args.group == "curves" and set(args.networks) != {2}:
+        parser.error("The sensitivity analysis uses KY 2.")
+    if args.group == "benchmark" and any(n not in BENCHMARK_NETWORKS for n in args.networks):
+        parser.error("The computational benchmark covers KY 1 through KY 10.")
+    if args.budget is not None and (args.budget < 0 or args.group == "benchmark"):
+        parser.error("--budget must be nonnegative and applies to main, bpc or curves.")
+    for number in args.networks:
+        run(number, args.group, REFERENCE_BUDGET if args.budget is None else args.budget)

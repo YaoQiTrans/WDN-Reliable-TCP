@@ -88,16 +88,22 @@ def solver_model(limit, memory_gb=6):
     return env, model
 
 
-def solve_master(problem, budget, p, rho, method="certified", limit=120, on_cut=None):
+def solve_master(problem, budget, p, rho, method="certified", limit=120, *, site_capacity=1, memory_gb=6):
+    """Solve M1 or M2, using integer installation counts when sites allow co-location."""
     start = perf_counter()
     _fail_probability.cache_clear()
     p, rho = rational(p), rational(rho)
     q = marginal_count(p,rho)
     groups = (Counter(zip(problem.families, problem.alarms)) if method == "m1"
               else Counter((family, 0) for family in problem.service_families))
-    env, model = solver_model(limit)
+    if site_capacity < 1:
+        raise ValueError("Site capacity must be positive")
+    counted = site_capacity > 1
+    if counted and len(set(problem.sites)) != problem.m:
+        raise ValueError("The count formulation requires distinct physical sites")
+    env, model = solver_model(limit, memory_gb)
     try:
-        x = model.addVars(problem.m, vtype=GRB.BINARY)
+        x = model.addVars(problem.m, ub=site_capacity, vtype=GRB.INTEGER if counted else GRB.BINARY)
         model.addConstr(x.sum() == budget)
         for j in range(1, problem.m):
             if problem.sites[j] == problem.sites[j-1]:
@@ -125,7 +131,7 @@ def solve_master(problem, budget, p, rho, method="certified", limit=120, on_cut=
                 common = fam[0]
                 for row in fam[1:]:
                     common &= row
-                branch = model.addVar(vtype=GRB.BINARY) if popcount(common)>=q else 0
+                branch = model.addVar(vtype=GRB.BINARY) if site_capacity*popcount(common)>=q else 0
                 if not isinstance(branch,int):
                     model.addConstr(branch <= z)
                     model.addConstr(count(common) >= q*branch)
@@ -146,12 +152,78 @@ def solve_master(problem, budget, p, rho, method="certified", limit=120, on_cut=
                     stats["oracle_events"] += mult
         model.ModelSense = GRB.MAXIMIZE
         remembered = {}
+        digits = {}
+        if counted and unchecked:
+            # Coverage rows use only x. Binary digits on oracle sites allow a lazy
+            # disjunction: at least one affected junction must gain a sensor.
+            oracle_sites = 0
+            for j in unchecked:
+                for row in families[j]:
+                    oracle_sites |= row
+            for i in bits(oracle_sites):
+                digits[i] = model.addVars(site_capacity.bit_length(), vtype=GRB.BINARY)
+                model.addConstr(x[i] == gp.quicksum((1<<k)*v for k,v in digits[i].items()))
         if unchecked:
             model.Params.LazyConstraints = 1
+        errors = []
+        def check_counts(cb, vals, claims):
+            occupied = {i: int(round(v)) for i,v in vals.items() if v>.5}
+            if sum(occupied.values()) != budget:
+                return
+            layout_key = tuple(occupied.items())
+            # Only installed instruments need individual bits for a probability check.
+            installed = {}
+            offset = 0
+            for i,n in occupied.items():
+                installed[i] = ((1<<n)-1)<<offset
+                offset += n
+            @lru_cache(maxsize=None)
+            def project(row):
+                return sum(block for i,block in installed.items() if row & (1<<i))
+            for j in unchecked:
+                if claims[j] < .5:
+                    continue
+                key = (j,layout_key)
+                if key not in remembered:
+                    witnesses = {project(row): row for row in families[j]}
+                    family = minimal(witnesses)
+                    failed = _fail_probability(family,p) > 1-rho
+                    cut = None
+                    if failed:
+                        rows = [witnesses[row] for row in failed_comparisons(family,(1<<budget)-1,p,rho)]
+                        union = 0
+                        for row in rows:
+                            union |= row
+                        cut = union
+                        stats["cuts_constructed"] += 1
+                    remembered[key] = cut
+                    stats["oracle_calls"] += 1
+                cut = remembered[key]
+                if cut is None:
+                    continue
+                empty_sites = cut
+                extra = gp.LinExpr()
+                for i in set(occupied):
+                    n = occupied[i]
+                    if not (cut & (1<<i)):
+                        continue
+                    empty_sites ^= 1<<i
+                    if n < site_capacity:
+                        # A larger count must set a bit that is zero in n.
+                        extra += gp.quicksum(v for k,v in digits[i].items() if not n & (1<<k))
+                cb.cbLazy(zvars[j] <= count(empty_sites) + extra)
+                stats["cut_submissions"] += 1
         def callback(cb, where):
             if where != GRB.Callback.MIPSOL:
                 return
             vals = cb.cbGetSolution(x)
+            if counted:
+                try:
+                    check_counts(cb, vals, cb.cbGetSolution(zvars))
+                except Exception as exc:
+                    errors.append(exc)
+                    cb.terminate()
+                return
             layout = sum(1<<j for j,v in vals.items() if v>.5)
             if popcount(layout) != budget:
                 return
@@ -169,17 +241,23 @@ def solve_master(problem, budget, p, rho, method="certified", limit=120, on_cut=
                 if outside is not None:
                     cb.cbLazy(zvars[j] <= count(outside))
                     stats["cut_submissions"] += 1
-                    if on_cut is not None:
-                        on_cut(families[j], layout, outside, stats["cut_submissions"])
         model.update()
         nrow,nvar=model.NumConstrs,model.NumVars
         if unchecked:
             model.optimize(callback)
         else:
             model.optimize()
-        return result(model,start,nrow,nvar,
-                      sum(1<<i for i in range(problem.m) if model.SolCount and x[i].X>.5),
-                      dict(stats))
+        if errors:
+            raise RuntimeError("Count-model probability separation failed") from errors[0]
+        details = dict(stats)
+        if counted:
+            counts = [int(round(x[i].X)) for i in range(problem.m)] if model.SolCount else None
+            details.update(site_counts=counts, installation_variables=problem.m,
+                           nonzeros=int(model.DNumNZs))
+            layout = None  # Physical multiplicities are returned in site_counts.
+        else:
+            layout = sum(1<<i for i in range(problem.m) if model.SolCount and x[i].X>.5)
+        return result(model,start,nrow,nvar,layout,details)
     finally:
         model.dispose()
         env.dispose()
@@ -201,14 +279,21 @@ def result(model,start,rows,cols,layout,stats):
                 rows=rows, variables=cols, solver_peak_gb=model.MaxMemUsed, **stats)
 
 
-def solve_direct(problem,budget,p,rho,limit=60,memory_gb=6,log_file=None):
-    """Deterministic equivalent with independent sensor failures on ordered installation slots."""
+def solve_direct(problem,budget,p,rho,limit=60,memory_gb=6,log_file=None,*,site_capacity=1):
+    """Assign ordered instruments to physical sites and enumerate instrument failure states."""
+    if site_capacity < 1:
+        raise ValueError("Site capacity must be positive")
     start=perf_counter()
     groups=Counter(problem.service_families)
     w,d=probability_weights(budget,p)
     rho=rational(rho)
     env,model=solver_model(limit,memory_gb)
+    building = True
     try:
+        # The solver's soft limit is checked during optimization. Apply the
+        # same allocation budget while constructing the explicit state matrix.
+        previous_memory_limit = model.Params.MemLimit
+        model.Params.MemLimit = min(previous_memory_limit, memory_gb)
         if log_file is not None:
             model.Params.LogToConsole = 0
             model.Params.OutputFlag = 1
@@ -216,8 +301,9 @@ def solve_direct(problem,budget,p,rho,limit=60,memory_gb=6,log_file=None):
         y=model.addVars(budget,problem.m,vtype=GRB.BINARY)
         for t in range(budget):
             model.addConstr(y.sum(t,"*")==1)
-        for j in range(problem.m):
-            model.addConstr(y.sum("*",j)<=1)
+        if site_capacity < budget:
+            for j in range(problem.m):
+                model.addConstr(y.sum("*",j)<=site_capacity)
         # Prefix ordering gives a unique slot assignment to each unordered layout.
         prefix=model.addVars(budget,problem.m,lb=0,ub=1)
         for t in range(budget):
@@ -225,7 +311,9 @@ def solve_direct(problem,budget,p,rho,limit=60,memory_gb=6,log_file=None):
                 previous=prefix[t,j-1] if j else 0
                 model.addConstr(prefix[t,j]==previous+y[t,j])
                 if t+1<budget:
-                    model.addConstr(previous>=prefix[t+1,j])
+                    # With co-location the next instrument may use the same site.
+                    left = previous if site_capacity == 1 else prefix[t,j]
+                    model.addConstr(left>=prefix[t+1,j])
         # Factor the repeated slot/site sums without changing the state LP.
         used_masks={mask for family in groups for mask in family}
         slot_hits={}
@@ -250,10 +338,23 @@ def solve_direct(problem,budget,p,rho,limit=60,memory_gb=6,log_file=None):
         model.ModelSense=GRB.MAXIMIZE
         model.update()
         rows,cols=model.NumConstrs,model.NumVars
+        model.Params.MemLimit = previous_memory_limit
+        building = False
         model.optimize()
-        layout=sum(1<<j for j in range(problem.m)
-                   if model.SolCount and sum(y[t,j].X for t in range(budget))>.5)
+        counts = ([round(sum(y[t,j].X for t in range(budget))) for j in range(problem.m)]
+                  if model.SolCount else None)
+        if site_capacity > 1:
+            return result(model,start,rows,cols,None,dict(site_counts=counts))
+        layout = sum(1<<j for j,n in enumerate(counts or []) if n)
         return result(model,start,rows,cols,layout,{})
+    except (gp.GurobiError, MemoryError) as error:
+        if not building or (isinstance(error, gp.GurobiError) and error.errno != GRB.Error.OUT_OF_MEMORY):
+            raise
+        elapsed = perf_counter() - start
+        return dict(status="build_memory_limit", termination_stage="construction",
+                    error=str(error), objective=None, bound=None, layout=None,
+                    elapsed=elapsed, solver_seconds=0.0, build_seconds=elapsed,
+                    gap=None, nodes=None, rows=None, variables=None)
     finally:
         model.dispose()
         env.dispose()

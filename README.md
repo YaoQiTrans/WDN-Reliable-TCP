@@ -1,89 +1,54 @@
 # Reliable placement of pressure sensors for burst identification in water distribution networks
 
-This repository contains the code and network inputs for comparing pressure sensor layouts under a fixed installation budget. The models use simulated pressure drops to determine which burst locations a set of sensors can distinguish.
+This repository contains the Python code and EPANET input files for comparing three ways to place pressure sensors under a fixed installation budget.
 
 | Model | Placement objective |
 | --- | --- |
-| BPC — Budgeted pair coverage | Maximize the number of burst pairs distinguished by at least one selected site, following Eq. (6) of [Xing et al. (2022)](https://doi.org/10.1016/j.aei.2021.101484). |
-| M1 — Reliable detection | Maximize the number of locations where detection meets the reliability target and the full sensor layout uniquely identifies the burst. |
-| M2 — Reliable detection and identification | Maximize the number of locations where the same available readings both detect and uniquely identify the burst with the required probability. |
+| BPC — Budgeted pair coverage | Maximize the number of burst pairs distinguishable when all sensors report, following Eq. (6) of [Xing et al. (2022)](https://doi.org/10.1016/j.aei.2021.101484). |
+| M1 — Reliable detection | Maximize the number of burst locations where detection meets the reliability target and the complete readings uniquely identify the location. |
+| M2 — Reliable detection and identification | Maximize the number of burst locations where the available readings both detect and uniquely identify the burst with the required probability. |
 
-BPC selects distinct junctions. M1 and M2 allow multiple sensors at a junction, each with an independent probability of failure.
+BPC selects distinct junctions. M1 and M2 allow multiple sensors at a junction, each of which can fail independently.
 
-## Installation
+## Installation and data
 
-The experiments use Python 3.9 and Gurobi 12.0.3 with a valid license. Install the Python dependencies from the repository root.
+The experiments use Python 3.9 and Gurobi 12.0.3. Install the dependencies from the repository root. The Kentucky optimization runs require a Gurobi license.
 
 ```sh
 python -m pip install -r requirements.txt
 ```
 
-The BPC benchmark also requires the C++17 solver. Build it once on the platform where you will run the experiments.
+`data/networks/` contains EPANET Example Network 2 (Net2) and the 18 Kentucky networks. The Kentucky models were deposited by Steven Hoagland under [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/). See the [Kentucky dataset](https://uknowledge.uky.edu/wdst/) and the database description by [Jolly et al. (2014)](https://doi.org/10.1061/%28ASCE%29WR.1943-5452.0000352).
 
-**Windows** (x64 Visual Studio Developer Command Prompt)
+## Running the experiments
 
-```bat
-if not exist output mkdir output
-cl /nologo /O2 /EHsc /std:c++17 /LD reliablewdn\pair_cover.cpp /Fooutput\pair_cover.obj /link /OUT:output\pair_cover.dll /IMPLIB:output\pair_cover.lib
-```
-
-**Linux**
-
-```sh
-mkdir -p output
-g++ -O3 -std=c++17 -fPIC -shared reliablewdn/pair_cover.cpp -o output/pair_cover.so
-```
-
-## Network data
-
-`data/networks/` contains the EPANET Net2 example and 18 Kentucky networks. Steven Hoagland deposited the Kentucky models in the University of Kentucky Water Distribution System Research Database under CC BY-NC 4.0. [Kentucky dataset](https://uknowledge.uky.edu/wdst/) · [Data license](https://creativecommons.org/licenses/by-nc/4.0/)
-
-## Placement experiments
-
-On Net2, enumerate the optimal two-sensor layouts for BPC, M1 and M2 and find the minimum number of sites that distinguish every resolvable burst pair. The layouts are saved in `results/net2.json`.
+To reproduce the Net2 example, generate its pressure readings and enumerate every two-sensor layout. The optimal layouts for each model are saved in `results/net2.json`.
 
 ```sh
 python scripts/generate_pressure.py net2
 python scripts/net2_study.py
 ```
 
-To compare all three models on KY 2, generate pressure signatures from `data/networks/ky2.inp` and solve the five-sensor placement problem. The reference setting uses a 10% sensor failure probability and a 90% reliability target.
+For the Kentucky experiments, first generate the reference pressure readings. The placement comparison uses 20 sensors, a 10% failure probability per sensor, and a 90% reliability target.
 
 ```sh
-python scripts/generate_pressure.py ky2
-python scripts/placement_experiments.py main 2
-python scripts/placement_experiments.py bpc 2
-```
-
-The run writes one file per model to `results/placement/`, ending in `_bpc.json`, `_m1.json` or `_certified.json` (M2). Each file lists the selected junctions in `sites`. To compare layouts, use `score.m2`, the number of burst locations reliably detected and identified by that layout.
-
-To run the comparison across all 18 Kentucky networks and the sensitivity analysis on KY 2, use PowerShell.
-
-```powershell
 python scripts/generate_pressure.py
-python scripts/placement_experiments.py main @(1..18)
-python scripts/placement_experiments.py bpc @(1..18)
+python scripts/full_observability.py
+python scripts/placement_experiments.py main
+python scripts/placement_experiments.py bpc
 python scripts/placement_experiments.py curves 2
+python scripts/placement_experiments.py benchmark
 ```
 
-## Additional experiments
+- `full_observability.py` finds the fewest working sensors needed to identify every burst location distinguishable with all candidate sites.
+- `main` solves M1 and M2, and `bpc` solves pair coverage on KY 1–18. Append a network number to run a single case, for example `main 2`. Each placement record includes the selected junctions (`sites`), the number of locations meeting the joint target (`score.m2`) when a layout was found, and the solver status and bound.
+- `curves 2` varies the sensor budget, failure probability and reliability target on KY 2.
+- `benchmark` compares the direct MILP, cuts without sensor-count rules, and the full algorithm on KY 1–10. Each method uses ten sensors, one solver thread, a one-hour optimization limit and a 12 GB memory limit.
 
-**Alternative layouts and burst sizes.** The shortlist study enumerates five-sensor layouts on 18 candidate junctions per network. The opening-size study evaluates the selected layouts when competing bursts can have reference discharges of 8, 10 or 12 L/s.
+To evaluate the fixed M1 and M2 layouts when competing bursts can have reference discharges of 8, 10 or 12 L/s, run the following after `main`.
 
-```powershell
-python scripts/colocated_study.py
-$nets = 1..18 | ForEach-Object { "ky$_" }
-python scripts/generate_pressure.py --opening 8 @nets
-python scripts/generate_pressure.py --opening 12 @nets
+```sh
+python scripts/generate_pressure.py --opening 8
+python scripts/generate_pressure.py --opening 12
 python scripts/opening_size_study.py
-```
-
-**Solver performance.** The timing runs compare exact methods on six shortlists and selected full networks. The cuts-only driver uses basic witness cuts. The greedy strengthening described in the timing appendix is available in `scripts/ky2_cut_ablation.py` for KY 2.
-
-```powershell
-python scripts/placement_experiments.py timing @(1..6)
-python scripts/placement_experiments.py scale 3 5
-python scripts/placement_experiments.py large-cuts 12 17
-python scripts/placement_experiments.py large-direct 17
-python scripts/placement_experiments.py large-direct 12 --direct-memory 18
 ```

@@ -12,3 +12,5 @@ __pycache__/
 /scripts/kentucky_tables.py
 /latex/
 /output/
+/data/maps/
+/tmp/

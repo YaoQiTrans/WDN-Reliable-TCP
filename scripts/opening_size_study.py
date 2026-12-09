@@ -1,19 +1,25 @@
 """Assess the selected sensor layouts against multiple admissible burst openings."""
 from argparse import ArgumentParser
+from fractions import Fraction
 from pathlib import Path
 import sys
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from reliablewdn.problem import probability_weights
-from scripts.placement_experiments import OUT, read, save
+from reliablewdn.scoring import joint_probability_evaluator
+from reliablewdn.problem import minimal
+from scripts.placement_experiments import COUNTED_OUT, REFERENCE_BUDGET, read, save
 
 
-def opening(net):
+def opening_path(net, budget):
+    return COUNTED_OUT / f"opening_{net}_b{budget}.json"
+
+
+def opening(net, budget=REFERENCE_BUDGET):
     results={}
     for method in ("m1","certified"):
-        run=read(net, method)
+        run=read(net, method, budget)
         if run["score"] is None:
             results[method]=None
             continue
@@ -32,26 +38,28 @@ def opening(net):
         true,main=scenarios[0]
         names=np.concatenate([s[0] for s in scenarios])
         values=np.vstack([s[1] for s in scenarios])
-        weights,den=probability_weights(5,.1)
-        mask=1<<np.arange(5)
-        # At most 32 distinct distinguishing sets are possible for a fixed layout.
+        mask = np.array([1<<i for i in range(len(layouts))],
+                        dtype=np.int64 if len(layouts)<64 else object)
+        joint = joint_probability_evaluator(run["p"])
+        rho = Fraction(str(run["rho"]))
         service=0
         for e,row in zip(true,main):
             rivals=np.unique((np.abs(values[names!=e]-row)>.10)@mask)
             if 0 in rivals: continue
             alarm_mask = (np.abs(row) > .10) @ mask
-            available=[y for y in range(1,32) if y & alarm_mask and np.all(y&rivals)]
-            mass=sum(weights[bin(y).count("1")] for y in available)
-            service+=int(10*mass>=9*den)
+            service += int(joint(minimal([int(alarm_mask),*map(int,rivals)])) >= rho)
+        joint.cache_clear()
         assert service<=run["score"]["m2"]
         results[method]=dict(original=run["score"]["m2"],enlarged=service,
                              rivals_by_opening=[len(s[0]) for s in scenarios])
-    return dict(network=net, **results)
+    return dict(network=net, budget=budget, **results)
 
 
 if __name__ == "__main__":
     parser = ArgumentParser()
     parser.add_argument("networks", type=int, nargs="*", default=list(range(1,19)))
-    for i in parser.parse_args().networks:
-        save(OUT/f"opening_ky{i}.json",opening(f"ky{i}"))
+    parser.add_argument("--budget",type=int,default=REFERENCE_BUDGET)
+    args = parser.parse_args()
+    for i in args.networks:
+        save(opening_path(f"ky{i}",args.budget),opening(f"ky{i}",args.budget))
         print("Evaluated opening sizes on KY",i,flush=True)
